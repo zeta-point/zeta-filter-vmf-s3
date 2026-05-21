@@ -1,0 +1,29 @@
+# Auto-generated figures (re-create via run.py / plot_*_split.py)
+fig_*.pdf
+fig_*.png
+fig_*.svg
+
+# Cached simulation arrays (re-create via `python run.py`)
+cache_*.npz
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env/
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
