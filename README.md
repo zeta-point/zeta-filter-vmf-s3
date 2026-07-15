@@ -4,11 +4,18 @@ Reference implementation and numerical experiments for the **Zeta filter** — a
 attitude estimator whose state is the natural parameter ζ = κμ ∈ ℝ⁴ of the von
 Mises–Fisher (vMF) distribution on the unit-quaternion sphere S³.
 
-This repository contains the simulation code that reproduces every figure in
-the accompanying paper. The filter is compared against the Mahony complementary
-filter, the Madgwick gradient-descent filter, and the multiplicative extended
-Kalman filter (MEKF) under both anisotropic and isotropic observation noise,
-with bias and noise sweeps.
+This repository contains the code behind the paper's validation. The filter is
+compared against the Mahony complementary filter, the Madgwick gradient-descent
+filter, and the multiplicative extended Kalman filter (MEKF) across three tiers:
+
+- **Synthetic simulation** — anisotropic and isotropic observation noise, with
+  bias and noise sweeps, convergence from wrong initial conditions, and a
+  settled 180° world-frame flip.
+- **Recorded flights** — a flying-wing UAV log and an EFIS-referenced light
+  aircraft flight. These use third-party data that is **not** redistributed
+  here; see [Flight-data availability](#flight-data-availability).
+- **On-target cost** — measured scalar-operation and STM32F429 (Cortex-M4F)
+  cycle counts for all four filters, in [`cbench/`](cbench/README.md).
 
 ## Repository contents
 
@@ -24,7 +31,44 @@ with bias and noise sweeps.
 
 The `plot_*_split.py` scripts only **replot** from cached arrays
 (`cache_anisotropic.npz`, `cache_isotropic.npz`) — they do not re-run the
-simulation. `run.py` is the only script that produces the caches.
+simulation. `run.py` is the only script that produces the caches. The article's
+combined single-column figures are written directly by `run.py`
+(`fig_comparison.*`, `fig_convergence.*`, `fig_noise_sweep.*`, `fig_bias*.*`,
+`fig_iso_noise_sweep.*`, `fig_bessel_approx.*`); the `run.py flip` target
+produces the two-panel `fig_convergence.*` (wrong-initialisation + settled flip).
+
+### Verification and property checks
+
+| File | Role |
+|---|---|
+| `check_equivariance.py` | Left-invariance (world frame) and body-frame equivariance, to machine precision. |
+| `check_convergence_multi.py` | Recovery from 30°/90°/180° initial errors (`fig_convergence_multi.*`). |
+| `check_bias_floor.py` | Constant-gyro-bias error-floor law and 1° crossover. |
+| `check_antipodal_stress.py` | Sign-selection stress near the antipode across four scenarios. |
+
+### Recorded-flight evaluation
+
+Reproduces the two flight experiments. The flight logs are third-party data and
+are **not** shipped here — see [Flight-data availability](#flight-data-availability).
+
+| File | Role |
+|---|---|
+| `flight_data.py` | Loader/preprocessing for the flying-wing UAV log (`data/uav_flight.mat`). |
+| `run_flight.py` | Runs the four filters on the UAV flight (MEKF as reference); prints the Table 3 deviations; writes `fig_flight_agreement.*`, `fig_flight_kappa.*`, `cache_flight.npz`. |
+| `plot_flight_agreement_from_cache.py` | Replots `fig_flight_agreement.*` from `cache_flight.npz`. |
+| `analyze_flight_dev.py` | Deviation statistics behind Table 3. |
+| `dynon_data.py` | Loader/sync for the Dynon SkyView + iPhone-13 EFIS flight (`data/dynon/`). |
+| `make_dynon_article_figs.py` | EFIS evaluation: `fig_dynon_roll.*` (Fig. 9), `fig_dynon_tilterr.*` (Fig. 10); prints the Table 4 tilt statistics. |
+| `check_fair_2d.py` | Train-half two-parameter tuning selection for the EFIS comparison. |
+| `check_fair_stats_air.py` | Airborne test-half statistics (tilt RMSE/median/p95 + heading-rate) for Table 4. |
+| `check_kappa_audit.py` | Concentration-equilibrium audit for the flight evaluations. |
+
+### On-target benchmark
+
+`cbench/` contains the measured C benchmark of all four filters — scalar
+operation counts and STM32F429 (Cortex-M4F, 180 MHz) DWT cycle counts behind
+Tables 5 and 6, plus the machine-precision verification harness. See
+[`cbench/README.md`](cbench/README.md).
 
 ## Requirements
 
@@ -62,12 +106,48 @@ You can also run individual stages of `run.py`:
 ```bash
 python run.py anisotropic   # tracking, convergence, noise sweep, bias sweep
 python run.py isotropic     # isotropic observation-noise sweep
+python run.py flip          # settled 180° flip (needs cache_anisotropic.npz first)
 python run.py bessel        # Bessel approximation validation only
 python run.py all           # same as no argument
 ```
 
+`fig_convergence.*` (Fig. 4: wrong-initialisation + settled flip) comes from the
+`flip` target, so run `anisotropic` before `flip`.
+
 All caches (`cache_*.npz`) and figures (`fig_*.pdf`, `fig_*.png`) are gitignored
 — they are regenerated from source.
+
+### Recorded-flight figures (require the third-party logs)
+
+With the datasets in place (see below), run from the repository root:
+
+```bash
+python run_flight.py                       # UAV: Fig. 8 + Table 3
+python make_dynon_article_figs.py          # EFIS: Fig. 9/10 + Table 4
+```
+
+### On-target benchmark
+
+See [`cbench/README.md`](cbench/README.md) for building and running the C
+benchmark (host op counts and STM32F429 cycle counts, Tables 5 and 6).
+
+## Flight-data availability
+
+The two recorded-flight experiments run on **third-party data that is not
+redistributed with this repository**. The synthetic simulation and the on-target
+benchmark need none of it. To reproduce the flight figures/tables, obtain the
+logs from the cited works and place them under `data/` (git-ignored):
+
+- **Flying-wing UAV** (Fig. 8, Table 3) — Zięba et al., *Aerospace* 2026, 13(3),
+  240, <https://doi.org/10.3390/aerospace13030240> (**[29]**). Put the log at
+  `data/uav_flight.mat` or set `ZETA_UAV_DATA`.
+- **Dynon + iPhone-13 EFIS flight** (Fig. 9/10, Table 4) — Kaczyński & Rzucidło,
+  *Sensors* 2026, 26(11), 3368, <https://doi.org/10.3390/s26113368> (**[30]**).
+  Put `lot_pomiary.mat` and `Lot_Czajka.mat` in `data/dynon/` or set
+  `DYNON_DATA_DIR`.
+
+See [`data/README.md`](data/README.md) for the expected file formats. If a log is
+missing, the loaders raise a clear error naming the dataset and its citation.
 
 ## Filter implementations
 
@@ -120,6 +200,18 @@ published descriptions:
   tracking.* In Proceedings of the 21st International Conference on
   Information Fusion (FUSION), Cambridge, UK, 10–13 July 2018; pp. 1345–1352.
   <https://doi.org/10.23919/ICIF.2018.8455299>
+
+## Flight-data sources
+
+The recorded-flight evaluations use logs from these works (data not
+redistributed here — see [Flight-data availability](#flight-data-availability)):
+
+- **[29]** Zięba, W.; Rzucidło, P.; Wałek, Ł. *Design and Flight Tests of a Small
+  Flying Wing UAV.* Aerospace 2026, 13(3), 240.
+  <https://doi.org/10.3390/aerospace13030240>
+- **[30]** Kaczyński, J.; Rzucidło, P. *A Concept for Smartphone-Based Emergency
+  Flight Data Indication Systems in Light Aircraft.* Sensors 2026, 26(11), 3368.
+  <https://doi.org/10.3390/s26113368>
 
 ## Acknowledgements
 

@@ -3,8 +3,18 @@ fig_*.pdf
 fig_*.png
 fig_*.svg
 
+# LaTeX stray output
+texput.log
+
+# cbench build artifacts (re-create via make host / make m4)
+cbench/build/
+
 # Cached simulation arrays (re-create via `python run.py`)
 cache_*.npz
+
+# Third-party flight datasets — not redistributed (see data/README.md)
+data/*
+!data/README.md
 
 # Python bytecode and caches
 __pycache__/
