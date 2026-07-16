@@ -1,0 +1,7 @@
+zeta-filter cbench @ STM32F429 180MHz, 512 samples, float32
+mahony  : min=1227 avg=1245 max=1284 cycles
+zeta    : min=2359 avg=3284 max=3407 cycles
+madgwick: min=964 avg=976 max=995 cycles
+madg-pl : min=3001 avg=3014 max=3043 cycles
+mekf    : min=41796 avg=41804 max=41814 cycles
+done (repeats every 5 s)

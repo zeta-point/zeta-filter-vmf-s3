@@ -264,6 +264,47 @@ def quest(b_list, r_list, weights):
 
     return q
 
+
+def kappa_obs_fisher(b_list, weights):
+    """Measurement concentration from the QUEST Fisher information.
+
+    The vector-measurement log-likelihood has Hessian (Fisher information)
+    F = sum_i a_i (I - b_i b_i^T) at the optimum, expressed in rotation-vector
+    coordinates. The vMF factor carries isotropic information (kappa/4) I_3,
+    and the scalar reduction adopted is the conservative (minimax)
+    projection -- the largest isotropic information dominated by F on every
+    axis:
+
+        kappa_obs = 4 * lambda_min(F)
+
+    Matching the weakest axis avoids overclaiming information on it (the
+    axis that dominates the attitude error), unlike mean-based projections
+    such as KL moment matching (kappa = 12/tr(F^-1), the harmonic mean of
+    the eigenvalues), which overweight the weak axis by ~3x when one axis
+    dominates. As the two reference vectors approach collinearity the
+    smallest eigenvalue -> 0 and kappa_obs -> 0, so observability degeneracy
+    is handled with no special case.
+
+    Args:
+        b_list: list of body-frame vectors (each (3,)); normalised internally.
+        weights: list of scalar weights a_i = 1/sigma_i^2.
+
+    Returns:
+        kappa_obs >= 0; exactly 0 for degenerate (collinear) geometry.
+    """
+    F = np.zeros((3, 3))
+    for b, a in zip(b_list, weights):
+        n = norm(b)
+        if n < 1e-12:
+            continue
+        bu = b / n
+        F += a * (np.eye(3) - np.outer(bu, bu))
+    lam = np.linalg.eigvalsh(F)
+    if lam[0] <= 1e-9 * max(lam[-1], 1.0):
+        return 0.0  # unobservable geometry: no rotational information
+    return 4.0 * lam[0]
+
+
 # ============================================================================
 # Zeta filter (Natural Parameter Attitude Filter)
 # ============================================================================
@@ -356,14 +397,18 @@ class MahonyFilter:
     Uses accelerometer + magnetometer for correction via cross-product error.
     """
 
-    def __init__(self, kp=1.0, ki=0.0):
+    def __init__(self, kp=1.0, ki=0.0, w_mag=0.5):
         """
         Args:
             kp: proportional gain
             ki: integral gain (0 = no bias estimation)
+            w_mag: magnetometer weight in the convex-combination error
+                e = 2 [(1 - w_mag) e_accel + w_mag e_mag]; w_mag = 0.5
+                reproduces the classical unweighted form e_accel + e_mag.
         """
         self.kp = kp
         self.ki = ki
+        self.w_mag = w_mag
         self.q = np.array([1.0, 0.0, 0.0, 0.0])
         self.bias = np.zeros(3)
 
@@ -396,10 +441,10 @@ class MahonyFilter:
         v_pred = quat_rotate(quat_conj(q), gravity_ref)
         w_pred = quat_rotate(quat_conj(q), mag_ref)
 
-        # Error via cross products
+        # Error via cross products (convex-weighted; w_mag=0.5 -> classical sum)
         e_accel = np.cross(a_body, v_pred)
         e_mag = np.cross(m_body, w_pred)
-        e = e_accel + e_mag
+        e = 2.0 * ((1.0 - self.w_mag) * e_accel + self.w_mag * e_mag)
 
         # PI correction
         self.bias += self.ki * e * dt
@@ -427,23 +472,29 @@ class MadgwickFilter:
     the Wahba cost function, avoiding convention-dependent Jacobian bugs.
     """
 
-    def __init__(self, beta=0.1):
+    def __init__(self, beta=0.1, w_mag=0.5):
         """
         Args:
             beta: gradient descent step size (rad/s).
+            w_mag: magnetometer weight in the Wahba cost
+                2 (1 - w_mag) ||g_err||^2 + 2 w_mag ||m_err||^2; w_mag = 0.5
+                reproduces the unweighted cost (the gradient is normalised,
+                so only the accel:mag ratio matters).
         """
         self.beta = beta
+        self.w_mag = w_mag
         self.q = np.array([1.0, 0.0, 0.0, 0.0])
 
     def _cost(self, q, accel, mag, gravity_ref, mag_ref):
-        """Wahba-like cost: sum of squared errors between predicted and measured vectors."""
+        """Wahba-like cost: weighted sum of squared vector errors."""
         q = q / norm(q)
         q_inv = quat_conj(q)
         g_pred = quat_rotate(q_inv, gravity_ref)
         m_pred = quat_rotate(q_inv, mag_ref)
         a = accel / norm(accel)
         m = mag / norm(mag)
-        return norm(g_pred - a)**2 + norm(m_pred - m)**2
+        return (2.0 * (1.0 - self.w_mag) * norm(g_pred - a)**2
+                + 2.0 * self.w_mag * norm(m_pred - m)**2)
 
     def update(self, omega, accel, mag, gravity_ref, mag_ref, dt):
         """Combined predict + correction step (gradient descent on Wahba cost).
@@ -711,8 +762,8 @@ def run_filter(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_w
         filter_type: one of 'zeta', 'mahony', 'madgwick', 'mekf'.
         params: dict of filter-specific parameters. Recognised keys:
             'kappa_scale' for 'zeta';
-            'kp', 'ki' for 'mahony';
-            'beta' for 'madgwick';
+            'kp', 'ki', 'w_mag' for 'mahony';
+            'beta', 'w_mag' for 'madgwick';
             'r_scale' for 'mekf' (scales measurement noise covariance).
         accel_noise_std: accelerometer noise standard deviation (g).
         mag_noise_std: magnetometer noise standard deviation (normalised).
@@ -728,7 +779,7 @@ def run_filter(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_w
     dt = t[1] - t[0]
     w_accel = 1.0 / accel_noise_std**2
     w_mag = 1.0 / mag_noise_std**2
-    kappa_obs = (w_accel + w_mag) * params.get('kappa_scale', 1.0)
+    kappa_scale = params.get('kappa_scale', 1.0)
 
     errors = np.zeros(N)
     concentration = np.zeros(N)
@@ -743,17 +794,23 @@ def run_filter(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_w
                 [gravity_world, mag_world],
                 [w_accel, w_mag]
             )
-            filt.update(kappa_obs * q_quest)
+            # Fisher-information (curvature) matched measurement concentration,
+            # computed per update from the current body-vector geometry.
+            kappa_obs_i = kappa_scale * kappa_obs_fisher(
+                [accel_meas[i], mag_meas[i]], [w_accel, w_mag])
+            filt.update(kappa_obs_i * q_quest)
             errors[i] = np.degrees(quat_error_angle(q_true[i], filt.get_quaternion()))
             concentration[i] = filt.get_concentration()
     elif filter_type == 'mahony':
-        filt = MahonyFilter(kp=params.get('kp', 1.0), ki=params.get('ki', 0.0))
+        filt = MahonyFilter(kp=params.get('kp', 1.0), ki=params.get('ki', 0.0),
+                            w_mag=params.get('w_mag', 0.5))
         for i in range(N):
             filt.update(omega_meas[i], accel_meas[i], mag_meas[i],
                         gravity_world, mag_world, dt)
             errors[i] = np.degrees(quat_error_angle(q_true[i], filt.get_quaternion()))
     elif filter_type == 'madgwick':
-        filt = MadgwickFilter(beta=params.get('beta', 0.041))
+        filt = MadgwickFilter(beta=params.get('beta', 0.041),
+                              w_mag=params.get('w_mag', 0.5))
         for i in range(N):
             filt.update(omega_meas[i], accel_meas[i], mag_meas[i],
                         gravity_world, mag_world, dt)
@@ -775,9 +832,13 @@ def tune_filters(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag
                  accel_noise_std, mag_noise_std, gyro_noise_intensity, tune_bias=False):
     """Optimise each filter's parameter(s) by minimising steady-state RMSE.
 
-    Uses Brent's bounded scalar minimisation in log-space for each filter. For
-    Mahony with `tune_bias=True`, a 1-D grid over integral gain ki is layered
-    on top of the Brent search over kp so that ki and kp are jointly tuned.
+    Uses Brent's bounded scalar minimisation in log-space for each filter.
+    The two complementary filters additionally receive a magnetometer weight
+    w_mag (convex accel/mag weighting; 0.5 = classical unweighted form):
+    Mahony is tuned by a grid over (ki, w_mag) with Brent on kp for each
+    combination (the ki grid collapses to {0} unless `tune_bias=True`), and
+    Madgwick by a grid over w_mag with Brent on beta. Zeta and MEKF tuning
+    are unchanged single-parameter Brent searches.
 
     Args:
         t: (N,) time array (s).
@@ -796,11 +857,14 @@ def tune_filters(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag
             bias); otherwise a 1 s transient is used.
 
     Returns:
-        best_kappa_scale: Zeta filter optimal measurement-concentration scale.
-        best_kp: Mahony optimal proportional gain.
-        best_ki: Mahony optimal integral gain (0.0 when tune_bias=False).
-        best_beta: Madgwick optimal gradient step size.
-        best_r_scale: MEKF optimal measurement-noise scaling factor.
+        dict with the optimal parameters:
+            'kappa_scale': Zeta filter measurement-concentration scale.
+            'kp': Mahony proportional gain.
+            'ki': Mahony integral gain (0.0 when tune_bias=False).
+            'w_mag_mahony': Mahony magnetometer weight.
+            'beta': Madgwick gradient step size.
+            'w_mag_madgwick': Madgwick magnetometer weight.
+            'r_scale': MEKF measurement-noise scaling factor.
     """
     from scipy.optimize import minimize_scalar
 
@@ -824,44 +888,65 @@ def tune_filters(t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag
             return rmse
         return objective
 
+    # Magnetometer-weight grid for the 2-DOF complementary filters
+    # (convex weight w in e = 2[(1-w) e_accel + w e_mag]; 0.5 = classical).
+    # Log-spaced toward small w because anisotropic noise (sigma_m >> sigma_a)
+    # pushes the optimum low; w cannot usefully reach 0 (yaw needs the mag).
+    w_grid = [0.003, 0.01, 0.03, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8]
+
     # Tune zeta filter: kappa_scale in [0.01, 10]
     res = minimize_scalar(make_objective('zeta', 'kappa_scale'),
                           bounds=(-2, 1), method='bounded')
     best_kappa_scale = 10**res.x
     best_zeta_rmse = res.fun
 
-    # Tune Mahony filter: kp in [0.01, 100]
-    # For bias tuning, do 2D grid on ki with Brent on kp for each ki
+    # Tune Mahony filter: 2-DOF (kp, w_mag), plus ki grid in bias scenarios.
+    # Grid over (ki, w_mag) with Brent on kp for each combination.
     best_mahony_rmse = np.inf
     best_kp = 1.0
     best_ki = 0.0
+    best_wm_mahony = 0.5
     ki_values = [0.0] if not tune_bias else [0.0] + list(np.logspace(-3, 1, 8))
     for ki in ki_values:
-        res = minimize_scalar(make_objective('mahony', 'kp', {'ki': ki}),
-                              bounds=(-2, 2), method='bounded')
-        if res.fun < best_mahony_rmse:
-            best_mahony_rmse = res.fun
-            best_kp = 10**res.x
-            best_ki = ki
+        for wm in w_grid:
+            res = minimize_scalar(make_objective('mahony', 'kp',
+                                                 {'ki': ki, 'w_mag': wm}),
+                                  bounds=(-2, 2), method='bounded')
+            if res.fun < best_mahony_rmse:
+                best_mahony_rmse = res.fun
+                best_kp = 10**res.x
+                best_ki = ki
+                best_wm_mahony = wm
 
-    # Tune Madgwick filter: beta in [0.001, 1.0]
-    res = minimize_scalar(make_objective('madgwick', 'beta'),
-                          bounds=(-3, 0), method='bounded')
-    best_beta = 10**res.x
-    best_madgwick_rmse = res.fun
+    # Tune Madgwick filter: 2-DOF (beta, w_mag)
+    best_madgwick_rmse = np.inf
+    best_beta = 0.1
+    best_wm_madgwick = 0.5
+    for wm in w_grid:
+        res = minimize_scalar(make_objective('madgwick', 'beta',
+                                             {'w_mag': wm}),
+                              bounds=(-3, 0), method='bounded')
+        if res.fun < best_madgwick_rmse:
+            best_madgwick_rmse = res.fun
+            best_beta = 10**res.x
+            best_wm_madgwick = wm
 
-    # Tune MEKF: r_scale in [0.01, 100]
+    # Tune MEKF: r_scale in [0.01, 100] (it already receives the true
+    # per-sensor sigmas, i.e. the full anisotropy knowledge)
     res = minimize_scalar(make_objective('mekf', 'r_scale'),
                           bounds=(-2, 2), method='bounded')
     best_r_scale = 10**res.x
     best_mekf_rmse = res.fun
 
     print(f"  Zeta     optimal: kappa_scale={best_kappa_scale:.4f}, RMSE={best_zeta_rmse:.3f} deg")
-    print(f"  Mahony   optimal: kp={best_kp:.4f}, ki={best_ki:.4f}, RMSE={best_mahony_rmse:.3f} deg")
-    print(f"  Madgwick optimal: beta={best_beta:.4f}, RMSE={best_madgwick_rmse:.3f} deg")
+    print(f"  Mahony   optimal: kp={best_kp:.4f}, ki={best_ki:.4f}, w_mag={best_wm_mahony:.3f}, RMSE={best_mahony_rmse:.3f} deg")
+    print(f"  Madgwick optimal: beta={best_beta:.4f}, w_mag={best_wm_madgwick:.3f}, RMSE={best_madgwick_rmse:.3f} deg")
     print(f"  MEKF     optimal: r_scale={best_r_scale:.4f}, RMSE={best_mekf_rmse:.3f} deg")
 
-    return best_kappa_scale, best_kp, best_ki, best_beta, best_r_scale
+    return {'kappa_scale': best_kappa_scale,
+            'kp': best_kp, 'ki': best_ki, 'w_mag_mahony': best_wm_mahony,
+            'beta': best_beta, 'w_mag_madgwick': best_wm_madgwick,
+            'r_scale': best_r_scale}
 
 
 def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
@@ -901,19 +986,26 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
     # Tune both filters
     print("\nTuning filters...")
-    best_kappa_scale, best_kp, best_ki, best_beta, best_r_scale = tune_filters(
+    tuned = tune_filters(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
+    best_kappa_scale = tuned['kappa_scale']
+    best_kp, best_ki = tuned['kp'], tuned['ki']
+    best_wm_mah = tuned['w_mag_mahony']
+    best_beta, best_wm_mad = tuned['beta'], tuned['w_mag_madgwick']
+    best_r_scale = tuned['r_scale']
 
     w_accel = 1.0 / accel_noise_std**2
     w_mag = 1.0 / mag_noise_std**2
-    kappa_obs = (w_accel + w_mag) * best_kappa_scale
+    # Nominal measurement concentration from the reference-vector geometry
+    kappa_obs = best_kappa_scale * kappa_obs_fisher(
+        [gravity_world, mag_world], [w_accel, w_mag])
 
     print(f"\nRunning with optimal parameters:")
     print(f"  Zeta:     kappa_obs = {kappa_obs:.1f} (scale={best_kappa_scale:.4f})")
-    print(f"  Mahony:   kp = {best_kp:.4f}, ki = {best_ki:.4f}")
-    print(f"  Madgwick: beta = {best_beta:.4f}")
+    print(f"  Mahony:   kp = {best_kp:.4f}, ki = {best_ki:.4f}, w_mag = {best_wm_mah:.3f}")
+    print(f"  Madgwick: beta = {best_beta:.4f}, w_mag = {best_wm_mad:.3f}")
     print(f"  MEKF:     r_scale = {best_r_scale:.4f}")
 
     # Run with optimal params
@@ -924,12 +1016,12 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
     )
     err_mahony, _ = run_filter(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
-        'mahony', {'kp': best_kp, 'ki': best_ki},
+        'mahony', {'kp': best_kp, 'ki': best_ki, 'w_mag': best_wm_mah},
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
     err_madgwick, _ = run_filter(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
-        'madgwick', {'beta': best_beta},
+        'madgwick', {'beta': best_beta, 'w_mag': best_wm_mad},
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
     # MEKF uses true noise parameters — no tuning needed (it's optimal by design)
@@ -1030,17 +1122,18 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
     q_wrong = quat_from_axis_angle(np.array([1, 1, 0]) / np.sqrt(2), np.pi)
 
     # Zeta: 1% of kappa_eq
-    kappa_obs_conv = (w_accel + w_mag) * best_kappa_scale
+    kappa_obs_conv = best_kappa_scale * kappa_obs_fisher(
+        [gravity_world, mag_world], [w_accel, w_mag])
     kappa_eq_conv = np.sqrt(kappa_obs_conv / (alpha * gyro_noise_intensity * dt))
     kappa_init = 0.01 * kappa_eq_conv
     zeta_conv = ZetaFilter(sigma_g_sq=gyro_noise_intensity)
     zeta_conv.zeta = kappa_init * q_wrong
 
     # Mahony/Madgwick: just wrong quaternion (no uncertainty to set)
-    mahony_conv = MahonyFilter(kp=best_kp, ki=best_ki)
+    mahony_conv = MahonyFilter(kp=best_kp, ki=best_ki, w_mag=best_wm_mah)
     mahony_conv.q = q_wrong.copy()
 
-    madgwick_conv = MadgwickFilter(beta=best_beta)
+    madgwick_conv = MadgwickFilter(beta=best_beta, w_mag=best_wm_mad)
     madgwick_conv.q = q_wrong.copy()
 
     # MEKF: 1% of equilibrium — run briefly to find trace_eq, then scale P
@@ -1078,7 +1171,9 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
             [gravity_world, mag_world],
             [w_accel, w_mag]
         )
-        zeta_conv.update(kappa_obs_conv * q_quest)
+        kobs_i = best_kappa_scale * kappa_obs_fisher(
+            [accel_meas2[i], mag_meas2[i]], [w_accel, w_mag])
+        zeta_conv.update(kobs_i * q_quest)
 
         mahony_conv.update(omega_meas2[i], accel_meas2[i], mag_meas2[i], gravity_world, mag_world, dt)
         madgwick_conv.update(omega_meas2[i], accel_meas2[i], mag_meas2[i], gravity_world, mag_world, dt)
@@ -1099,9 +1194,9 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
     ax.set_ylabel('Angular error (deg)')
     ax.set_xlabel('Time (s)')
     ax.set_title('Convergence from 180° Wrong Initial Condition')
+    ax.set_yscale('log')
     ax.legend()
-    ax.grid(True, alpha=0.3)
-    ax.set_ylim(bottom=0)
+    ax.grid(True, alpha=0.3, which='both')
 
     plt.tight_layout()
     plt.savefig('fig_convergence.pdf', dpi=150, bbox_inches='tight')
@@ -1126,19 +1221,26 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
         # Tune all filters at this noise level
         print(f"  Noise sweep: sigma_g2={sigma_g2:.1e} ({list(noise_levels).index(sigma_g2)+1}/{len(noise_levels)})", flush=True)
-        ks_opt, kp_opt, ki_opt, beta_opt, rs_opt = tune_filters(
+        tuned_s = tune_filters(
             t, q_t, om_m, ac_m, mg_m, gw, mw,
             accel_noise_std, mag_noise_std, sigma_g2
         )
+        ks_opt = tuned_s['kappa_scale']
+        kp_opt, ki_opt, wm_mah_opt = (tuned_s['kp'], tuned_s['ki'],
+                                      tuned_s['w_mag_mahony'])
+        beta_opt, wm_mad_opt = tuned_s['beta'], tuned_s['w_mag_madgwick']
+        rs_opt = tuned_s['r_scale']
 
         ez, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'zeta', {'kappa_scale': ks_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         em, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'mahony', {'kp': kp_opt, 'ki': ki_opt},
+                           'mahony', {'kp': kp_opt, 'ki': ki_opt,
+                                      'w_mag': wm_mah_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         ed, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'madgwick', {'beta': beta_opt},
+                           'madgwick', {'beta': beta_opt,
+                                        'w_mag': wm_mad_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         ek, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'mekf', {'r_scale': rs_opt},
@@ -1181,19 +1283,26 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
     # Tune all filters on biased data (each filter gets its best chance)
     print("Tuning filters for bias scenario...")
-    ks_b, kp_b, ki_b, beta_b, rs_b = tune_filters(
+    tuned_b = tune_filters(
         t, q_true_b, omega_meas_b, accel_meas_b, mag_meas_b, gravity_world, mag_world,
         accel_noise_std, mag_noise_std, gyro_noise_intensity, tune_bias=True
     )
+    ks_b = tuned_b['kappa_scale']
+    kp_b, ki_b, wm_mah_b = (tuned_b['kp'], tuned_b['ki'],
+                            tuned_b['w_mag_mahony'])
+    beta_b, wm_mad_b = tuned_b['beta'], tuned_b['w_mag_madgwick']
+    rs_b = tuned_b['r_scale']
 
     err_zeta_b, _ = run_filter(t, q_true_b, omega_meas_b, accel_meas_b, mag_meas_b,
                                gravity_world, mag_world, 'zeta', {'kappa_scale': ks_b},
                                accel_noise_std, mag_noise_std, gyro_noise_intensity)
     err_mahony_b, _ = run_filter(t, q_true_b, omega_meas_b, accel_meas_b, mag_meas_b,
-                                 gravity_world, mag_world, 'mahony', {'kp': kp_b, 'ki': ki_b},
+                                 gravity_world, mag_world,
+                                 'mahony', {'kp': kp_b, 'ki': ki_b, 'w_mag': wm_mah_b},
                                  accel_noise_std, mag_noise_std, gyro_noise_intensity)
     err_madgwick_b, _ = run_filter(t, q_true_b, omega_meas_b, accel_meas_b, mag_meas_b,
-                                   gravity_world, mag_world, 'madgwick', {'beta': beta_b},
+                                   gravity_world, mag_world,
+                                   'madgwick', {'beta': beta_b, 'w_mag': wm_mad_b},
                                    accel_noise_std, mag_noise_std, gyro_noise_intensity)
     err_mekf_b, _ = run_filter(t, q_true_b, omega_meas_b, accel_meas_b, mag_meas_b,
                                gravity_world, mag_world, 'mekf', {'r_scale': rs_b},
@@ -1252,19 +1361,26 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
         # Tune all filters for this bias level
         print(f"  Bias sweep: |b|={np.degrees(b_mag):.3f} deg/s ({list(bias_magnitudes).index(b_mag)+1}/{len(bias_magnitudes)})", flush=True)
-        ks_opt, kp_opt, ki_opt, beta_opt, rs_opt = tune_filters(
+        tuned_s = tune_filters(
             t, q_t, om_m, ac_m, mg_m, gw, mw,
             accel_noise_std, mag_noise_std, gyro_noise_intensity, tune_bias=True
         )
+        ks_opt = tuned_s['kappa_scale']
+        kp_opt, ki_opt, wm_mah_opt = (tuned_s['kp'], tuned_s['ki'],
+                                      tuned_s['w_mag_mahony'])
+        beta_opt, wm_mad_opt = tuned_s['beta'], tuned_s['w_mag_madgwick']
+        rs_opt = tuned_s['r_scale']
 
         ez, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'zeta', {'kappa_scale': ks_opt},
                            accel_noise_std, mag_noise_std, gyro_noise_intensity)
         em, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'mahony', {'kp': kp_opt, 'ki': ki_opt},
+                           'mahony', {'kp': kp_opt, 'ki': ki_opt,
+                                      'w_mag': wm_mah_opt},
                            accel_noise_std, mag_noise_std, gyro_noise_intensity)
         ed, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'madgwick', {'beta': beta_opt},
+                           'madgwick', {'beta': beta_opt,
+                                        'w_mag': wm_mad_opt},
                            accel_noise_std, mag_noise_std, gyro_noise_intensity)
         ek, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'mekf', {'r_scale': rs_opt},
@@ -1294,6 +1410,10 @@ def run_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
     # Cache all raw data for replotting
     np.savez('cache_anisotropic.npz',
+             tuned_kappa_scale=best_kappa_scale, tuned_kp=best_kp,
+             tuned_ki=best_ki, tuned_wm_mahony=best_wm_mah,
+             tuned_beta=best_beta, tuned_wm_madgwick=best_wm_mad,
+             tuned_rscale=best_r_scale,
              t=t, err_zeta=err_zeta, err_mahony=err_mahony, err_madgwick=err_madgwick,
              err_mekf=err_mekf, concentration=concentration, omega_true=omega_true,
              kappa_obs=kappa_obs, gyro_noise_intensity=gyro_noise_intensity, dt=dt,
@@ -1353,19 +1473,26 @@ def run_isotropic_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
 
     # Tune all filters
     print("\nTuning filters (isotropic noise)...")
-    best_kappa_scale, best_kp, best_ki, best_beta, best_r_scale = tune_filters(
+    tuned = tune_filters(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
+    best_kappa_scale = tuned['kappa_scale']
+    best_kp, best_ki = tuned['kp'], tuned['ki']
+    best_wm_mah = tuned['w_mag_mahony']
+    best_beta, best_wm_mad = tuned['beta'], tuned['w_mag_madgwick']
+    best_r_scale = tuned['r_scale']
 
     w_accel = 1.0 / accel_noise_std**2
     w_mag = 1.0 / mag_noise_std**2
-    kappa_obs = (w_accel + w_mag) * best_kappa_scale
+    # Nominal measurement concentration from the reference-vector geometry
+    kappa_obs = best_kappa_scale * kappa_obs_fisher(
+        [gravity_world, mag_world], [w_accel, w_mag])
 
     print(f"\nRunning with optimal parameters (isotropic):")
     print(f"  Zeta:     kappa_obs = {kappa_obs:.1f} (scale={best_kappa_scale:.4f})")
-    print(f"  Mahony:   kp = {best_kp:.4f}, ki = {best_ki:.4f}")
-    print(f"  Madgwick: beta = {best_beta:.4f}")
+    print(f"  Mahony:   kp = {best_kp:.4f}, ki = {best_ki:.4f}, w_mag = {best_wm_mah:.3f}")
+    print(f"  Madgwick: beta = {best_beta:.4f}, w_mag = {best_wm_mad:.3f}")
     print(f"  MEKF:     r_scale = {best_r_scale:.4f}")
 
     # Run with optimal params
@@ -1376,12 +1503,12 @@ def run_isotropic_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
     )
     err_mahony, _ = run_filter(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
-        'mahony', {'kp': best_kp, 'ki': best_ki},
+        'mahony', {'kp': best_kp, 'ki': best_ki, 'w_mag': best_wm_mah},
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
     err_madgwick, _ = run_filter(
         t, q_true, omega_meas, accel_meas, mag_meas, gravity_world, mag_world,
-        'madgwick', {'beta': best_beta},
+        'madgwick', {'beta': best_beta, 'w_mag': best_wm_mad},
         accel_noise_std, mag_noise_std, gyro_noise_intensity
     )
     err_mekf, _ = run_filter(
@@ -1474,19 +1601,26 @@ def run_isotropic_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
         )
 
         print(f"  Iso noise sweep: sigma_g2={sigma_g2:.1e} ({list(noise_levels).index(sigma_g2)+1}/{len(noise_levels)})", flush=True)
-        ks_opt, kp_opt, ki_opt, beta_opt, rs_opt = tune_filters(
+        tuned_s = tune_filters(
             t, q_t, om_m, ac_m, mg_m, gw, mw,
             accel_noise_std, mag_noise_std, sigma_g2
         )
+        ks_opt = tuned_s['kappa_scale']
+        kp_opt, ki_opt, wm_mah_opt = (tuned_s['kp'], tuned_s['ki'],
+                                      tuned_s['w_mag_mahony'])
+        beta_opt, wm_mad_opt = tuned_s['beta'], tuned_s['w_mag_madgwick']
+        rs_opt = tuned_s['r_scale']
 
         ez, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'zeta', {'kappa_scale': ks_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         em, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'mahony', {'kp': kp_opt, 'ki': ki_opt},
+                           'mahony', {'kp': kp_opt, 'ki': ki_opt,
+                                      'w_mag': wm_mah_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         ed, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
-                           'madgwick', {'beta': beta_opt},
+                           'madgwick', {'beta': beta_opt,
+                                        'w_mag': wm_mad_opt},
                            accel_noise_std, mag_noise_std, sigma_g2)
         ek, _ = run_filter(t, q_t, om_m, ac_m, mg_m, gw, mw,
                            'mekf', {'r_scale': rs_opt},
@@ -1525,6 +1659,194 @@ def run_isotropic_simulation(duration=30.0, dt=0.01, gyro_noise_intensity=1e-4,
     print("Cached: cache_isotropic.npz")
 
     print("\nIsotropic simulation done.")
+
+
+def run_flip_test(duration=30.0, dt=0.01, t_flip=15.0, gyro_noise_intensity=1e-4,
+                  accel_noise_std=0.002, mag_noise_std=0.03, seed=42):
+    """Settled-filter 180-degree flip test.
+
+    Complements the wrong-initialization experiment: all four filters first
+    track normally for t_flip seconds and settle at their certainty
+    equilibria; then the TRUE attitude is flipped 180 degrees in the world
+    frame (q_true -> q_flip x q_true) without any gyroscope transient -- the
+    body rates remain valid for the flipped trajectory, so the gyro is blind
+    to the jump while accelerometer and magnetometer report the new attitude.
+    Every filter is thus confidently wrong by 180 degrees.
+
+    Tuned parameters are read from cache_anisotropic.npz (run the
+    'anisotropic' target first). Produces the two-panel fig_convergence
+    (top: weak-prior recovery from cache, bottom: settled flip) and
+    cache_flip.npz.
+    """
+    cache = np.load('cache_anisotropic.npz')
+    # Baseline anisotropic 2-DOF winners (gain + magnetometer weight
+    # protocol), as in check_convergence_multi.py; cache overrides if the
+    # tuned keys are present
+    best_kappa_scale = 1.0  # theory value; kappa_obs = 4*lambda_min(F)
+    best_kp, best_ki, best_beta, best_r_scale = 30.08, 0.0, 0.180, 1.22
+    best_wm_mah, best_wm_mad = 0.10, 0.03
+    if 'tuned_kp' in cache:
+        best_kappa_scale = float(cache['tuned_kappa_scale'])
+        best_kp = float(cache['tuned_kp'])
+        best_ki = float(cache['tuned_ki'])
+        best_beta = float(cache['tuned_beta'])
+        best_r_scale = float(cache['tuned_rscale'])
+        best_wm_mah = float(cache['tuned_wm_mahony'])
+        best_wm_mad = float(cache['tuned_wm_madgwick'])
+
+    np.random.seed(seed + 1)  # fresh noise realization, same statistics
+    t, q_true, omega_true = generate_trajectory(duration, dt)
+    N = len(t)
+    i_flip = int(round(t_flip / dt))
+
+    # World-frame flip about the same axis as the wrong-initialization test
+    q_flip = quat_from_axis_angle(np.array([1, 1, 0]) / np.sqrt(2), np.pi)
+    q_comp = q_true.copy()
+    for i in range(i_flip, N):
+        q_comp[i] = quat_normalize(quat_mult(q_flip, q_true[i]))
+
+    # Sensors from the composite truth: gyro sees the (unchanged) body rates,
+    # accel/mag report the flipped attitude from t_flip on
+    omega_meas, accel_meas, mag_meas, gravity_world, mag_world = simulate_sensors(
+        t, q_comp, omega_true, gyro_noise_intensity, accel_noise_std, mag_noise_std
+    )
+
+    w_accel = 1.0 / accel_noise_std**2
+    w_mag = 1.0 / mag_noise_std**2
+
+    alpha = 2.0 / 3.0
+    kappa_obs_nom = best_kappa_scale * kappa_obs_fisher(
+        [gravity_world, mag_world], [w_accel, w_mag])
+    kappa_eq = np.sqrt(kappa_obs_nom / (alpha * gyro_noise_intensity * dt))
+    rho_eq = kappa_obs_nom / kappa_eq
+
+    # Theory prediction: iterate the exact per-cycle maps from the cut locus
+    # (90 deg in quaternion space) at equilibrium concentration until the
+    # attitude error re-enters the 2-degree band (1 deg in quaternion space)
+    theta = np.pi / 2
+    kappa_pred = kappa_eq
+    n_pred = 0
+    band_q = np.radians(2.0) / 2  # 2 deg attitude = 1 deg quaternion
+    while theta > band_q and n_pred < 100000:
+        kappa_pred = kappa_pred / (1.0 + alpha * gyro_noise_intensity * kappa_pred * dt)
+        rho = kappa_obs_nom / kappa_pred
+        theta_new = np.arctan2(np.sin(theta), np.cos(theta) + rho)
+        kappa_pred = np.sqrt(kappa_pred**2 + kappa_obs_nom**2
+                             + 2 * kappa_pred * kappa_obs_nom * np.cos(theta_new))
+        theta = theta_new
+        n_pred += 1
+    t_pred = n_pred * dt
+
+    print(f"Flip test: flip at t={t_flip}s, axis (1,1,0)/sqrt(2), world frame")
+    print(f"  kappa_obs={kappa_obs_nom:.1f}, kappa_eq={kappa_eq:.0f}, "
+          f"rho_eq={rho_eq:.4f}")
+    print(f"  Theory: {n_pred} updates = {t_pred:.2f}s to the 2-degree band")
+
+    # Run all four filters, correctly initialized, through settle + flip
+    zeta_f = ZetaFilter(sigma_g_sq=gyro_noise_intensity)
+    mahony_f = MahonyFilter(kp=best_kp, ki=best_ki, w_mag=best_wm_mah)
+    madgwick_f = MadgwickFilter(beta=best_beta, w_mag=best_wm_mad)
+    mekf_f = MEKFFilter(sigma_g_sq=gyro_noise_intensity,
+                        sigma_a=accel_noise_std * np.sqrt(best_r_scale),
+                        sigma_m=mag_noise_std * np.sqrt(best_r_scale))
+
+    err_zeta_f = np.zeros(N)
+    err_mahony_f = np.zeros(N)
+    err_madgwick_f = np.zeros(N)
+    err_mekf_f = np.zeros(N)
+    conc_f = np.zeros(N)
+
+    for i in range(N):
+        if i > 0:
+            zeta_f.predict(omega_meas[i], dt)
+        q_quest = quest(
+            [accel_meas[i], mag_meas[i]],
+            [gravity_world, mag_world],
+            [w_accel, w_mag]
+        )
+        kobs_i = best_kappa_scale * kappa_obs_fisher(
+            [accel_meas[i], mag_meas[i]], [w_accel, w_mag])
+        zeta_f.update(kobs_i * q_quest)
+
+        mahony_f.update(omega_meas[i], accel_meas[i], mag_meas[i],
+                        gravity_world, mag_world, dt)
+        madgwick_f.update(omega_meas[i], accel_meas[i], mag_meas[i],
+                          gravity_world, mag_world, dt)
+        mekf_f.update(omega_meas[i], accel_meas[i], mag_meas[i],
+                      gravity_world, mag_world, dt)
+
+        err_zeta_f[i] = np.degrees(quat_error_angle(q_comp[i], zeta_f.get_quaternion()))
+        err_mahony_f[i] = np.degrees(quat_error_angle(q_comp[i], mahony_f.get_quaternion()))
+        err_madgwick_f[i] = np.degrees(quat_error_angle(q_comp[i], madgwick_f.get_quaternion()))
+        err_mekf_f[i] = np.degrees(quat_error_angle(q_comp[i], mekf_f.get_quaternion()))
+        conc_f[i] = zeta_f.get_concentration()
+
+    # Recovery time: last exit from the 2-degree band after the flip
+    def recovery_time(err):
+        above = np.where(err[i_flip:] >= 2.0)[0]
+        if len(above) == 0:
+            return 0.0
+        if above[-1] == N - 1 - i_flip:
+            return np.inf  # never recovered
+        return t[i_flip + above[-1] + 1] - t_flip
+
+    rec = {name: recovery_time(e) for name, e in
+           [('Zeta', err_zeta_f), ('Mahony', err_mahony_f),
+            ('Madgwick', err_madgwick_f), ('MEKF', err_mekf_f)]}
+    print("  Measured recovery to the 2-degree band:")
+    for name, r in rec.items():
+        print(f"    {name:9s} {r:.2f} s")
+    print(f"  Zeta concentration through the transient: "
+          f"min={conc_f[i_flip:].min():.0f}, max={conc_f[i_flip:].max():.0f} "
+          f"(kappa_eq={kappa_eq:.0f})")
+
+    # Two-panel figure: weak-prior recovery (from cache) + settled flip
+    err_zeta_conv = cache['err_zeta_conv']
+    err_mahony_conv = cache['err_mahony_conv']
+    err_madgwick_conv = cache['err_madgwick_conv']
+    err_mekf_conv = cache['err_mekf_conv']
+    t_conv = cache['t']
+
+    fig, axes = plt.subplots(2, 1, figsize=(10, 8))
+
+    ax = axes[0]
+    ax.plot(t_conv, err_zeta_conv, 'b-', linewidth=1.5, label='Zeta filter')
+    ax.plot(t_conv, err_mahony_conv, 'r-', linewidth=1.5, label='Mahony filter')
+    ax.plot(t_conv, err_madgwick_conv, 'm-', linewidth=1.5, label='Madgwick filter')
+    ax.plot(t_conv, err_mekf_conv, 'g-', linewidth=1.5, label='MEKF')
+    ax.set_ylabel('Angular error (deg)')
+    ax.set_title('(a) 180° wrong initialization at 1% equilibrium certainty')
+    ax.set_yscale('log')
+    ax.legend()
+    ax.grid(True, alpha=0.3, which='both')
+
+    ax = axes[1]
+    ax.plot(t, err_zeta_f, 'b-', linewidth=1.5, label='Zeta filter')
+    ax.plot(t, err_mahony_f, 'r-', linewidth=1.5, label='Mahony filter')
+    ax.plot(t, err_madgwick_f, 'm-', linewidth=1.5, label='Madgwick filter')
+    ax.plot(t, err_mekf_f, 'g-', linewidth=1.5, label='MEKF')
+    ax.axvline(x=t_flip, color='k', linestyle='--', linewidth=1.0, alpha=0.6)
+    ax.text(t_flip + 0.2, 0.02, '180° flip', fontsize=10)
+    ax.set_ylabel('Angular error (deg)')
+    ax.set_xlabel('Time (s)')
+    ax.set_title('(b) 180° flip of the true attitude at t = 15 s, filters settled')
+    ax.set_yscale('log')
+    ax.legend()
+    ax.grid(True, alpha=0.3, which='both')
+
+    plt.tight_layout()
+    plt.savefig('fig_convergence.pdf', dpi=150, bbox_inches='tight')
+    plt.savefig('fig_convergence.png', dpi=150, bbox_inches='tight')
+    print("Saved: fig_convergence.pdf")
+
+    np.savez('cache_flip.npz',
+             t=t, t_flip=t_flip, err_zeta=err_zeta_f, err_mahony=err_mahony_f,
+             err_madgwick=err_madgwick_f, err_mekf=err_mekf_f,
+             concentration=conc_f, kappa_obs=kappa_obs_nom, kappa_eq=kappa_eq,
+             rho_eq=rho_eq, n_pred=n_pred, t_pred=t_pred,
+             rec_zeta=rec['Zeta'], rec_mahony=rec['Mahony'],
+             rec_madgwick=rec['Madgwick'], rec_mekf=rec['MEKF'])
+    print("Cached: cache_flip.npz")
 
 
 def plot_bessel_validation():
@@ -1607,13 +1929,15 @@ if __name__ == '__main__':
             run_simulation()
         elif target == 'isotropic':
             run_isotropic_simulation()
+        elif target == 'flip':
+            run_flip_test()
         elif target == 'all':
             run_simulation()
             run_isotropic_simulation()
             plot_bessel_validation()
         else:
             print(f"Unknown target: {target}")
-            print("Usage: run.py [all|anisotropic|isotropic|bessel]")
+            print("Usage: run.py [all|anisotropic|isotropic|flip|bessel]")
     else:
         run_simulation()
         run_isotropic_simulation()
